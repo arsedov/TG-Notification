@@ -1,5 +1,6 @@
 import os
 import logging
+import secrets
 from fastapi import FastAPI, Header, HTTPException, Depends, status, Request
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -30,7 +31,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 async def startup_event():
     logger.info("Service starting up...")
     if not AUTH_KEY:
-        logger.warning("AUTH_KEY is not set! Service will be wide open or reject everything.")
+        logger.warning("AUTH_KEY is not set! All /notify requests will be rejected.")
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is missing!")
     if not TELEGRAM_CHAT_ID:
@@ -40,8 +41,14 @@ class Notification(BaseModel):
     message: str
 
 async def verify_auth_key(request: Request, x_auth_key: str = Header(None)):
-    if x_auth_key != AUTH_KEY:
-        logger.warning(f"Unauthorized access attempt from {request.client.host}")
+    # Без AUTH_KEY не пускаем никого: иначе запрос без заголовка проходил бы
+    # проверку (None == None). Сравнение за постоянное время, чтобы ключ
+    # нельзя было подобрать по времени ответа.
+    if not AUTH_KEY or not x_auth_key or not secrets.compare_digest(
+            x_auth_key.encode(), AUTH_KEY.encode()):
+        # За Caddy request.client.host — адрес прокси, настоящий клиент в X-Forwarded-For
+        client = request.headers.get("x-forwarded-for", request.client.host)
+        logger.warning(f"Unauthorized access attempt from {client}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing Authorization Key"
@@ -89,7 +96,8 @@ async def send_notification(notification: Notification, _ = Depends(verify_auth_
             logger.exception("Unexpected error while sending to Telegram")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"An error occurred: {str(e)}"
+                # Текст исключения httpx может содержать URL запроса, а в нём токен бота
+                detail="An error occurred while sending to Telegram"
             )
 
 @app.get("/health")
